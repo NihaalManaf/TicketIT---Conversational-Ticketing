@@ -1,0 +1,168 @@
+"""
+AWS Lambda Ticket Generation Contract
+This file defines the data structures and pseudo-code logic for the AWS Lambda function
+that generates tickets (JPG images with QR codes) and uploads them to S3.
+Triggered by Ticket Generation Queue (TGQ) after successful payment.
+"""
+
+from enum import Enum
+from typing import Optional, Dict, Any
+from pydantic import BaseModel, UUID4
+from datetime import datetime
+
+# --- Data Structures ---
+
+class JobStatus(str, Enum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    TICKET_ISSUED = "ticket_issued"
+    TELEGRAM_SENT = "telegram_sent"
+    FAILED = "failed"
+
+class TicketJobPayload(BaseModel):
+    """Payload received from Ticket Generation Queue (TGQ)"""
+    job_id: UUID4
+    payment_id: UUID4
+    user_id: UUID4
+    event_id: UUID4
+    retry_count: int
+
+# --- AWS Lambda Handler Logic ---
+
+class TicketGenerationLambda:
+    """
+    AWS Lambda function that generates ticket images (JPG) with QR codes.
+    Subscribes to Ticket Generation Queue (TGQ).
+    """
+    
+    def __init__(self, db, s3_client, qr_generator, image_generator):
+        self.db = db
+        self.s3 = s3_client
+        self.qr_generator = qr_generator  # For generating QR codes
+        self.image_generator = image_generator  # For creating JPG images
+    
+    async def lambda_handler(self, event: Dict):
+        """
+        Main Lambda entry point.
+        Receives message from TGQ (SQS, SNS, or EventBridge).
+        """
+        try:
+            # Extract job payload from event
+            payload = TicketJobPayload(**event)
+            
+            # Process the ticket generation job
+            await self.process_job(payload.job_id)
+            
+            return {"statusCode": 200, "body": "Ticket generated successfully"}
+        except Exception as e:
+            # Log error and potentially re-queue for retry
+            print(f"Error processing ticket job: {e}")
+            return {"statusCode": 500, "body": str(e)}
+    
+    async def process_job(self, job_id: UUID4):
+        """
+        Main execution loop for a single job.
+        Idempotent: Can be run multiple times safely.
+        """
+        # 1. Load Context
+        job = await self.db.fetch_job(job_id)
+        if job.status == JobStatus.TELEGRAM_SENT:
+            return # Already done
+
+        # 2. Generate Ticket Image (if not exists)
+        ticket = await self.db.fetch_ticket_by_payment(job.payment_id)
+        if not ticket:
+            event = await self.db.fetch_event(job.event_id)
+            user = await self.db.fetch_user(job.user_id)
+            
+            # Generate unique ticket code (for QR code)
+            ticket_code = self._generate_ticket_code(job.payment_id, user.id)
+            
+            # CPU Intensive: Generate JPG image with QR code and ticket details
+            jpg_bytes = self.generate_ticket_image(
+                event=event,
+                user=user,
+                ticket_code=ticket_code
+            )
+            
+            # I/O: Upload to S3
+            s3_key = f"tickets/{event.id}/{job.payment_id}.jpg"
+            s3_url = self.s3.upload(key=s3_key, body=jpg_bytes, content_type="image/jpeg")
+            
+            # DB: Save Ticket
+            ticket = await self.db.create_ticket(
+                payment_id=job.payment_id,
+                ticket_code=ticket_code,
+                s3_url=s3_url
+            )
+            
+            await self.db.update_job_status(job_id, JobStatus.TICKET_ISSUED)
+        
+        # 3. Send Telegram (if not sent)
+        # Note: This might be handled by a separate service, but included here for completeness
+        if not ticket.telegram_message_id:
+            try:
+                chat_id = await self.db.get_user_chat_id(job.user_id)
+                # Send JPG image via Telegram Bot API
+                msg = await self._send_telegram_photo(chat_id, ticket.s3_url)
+                
+                # DB: Record Message ID (Idempotency)
+                await self.db.update_ticket_telegram_id(ticket.id, msg.message_id)
+            except TelegramRateLimit:
+                # Let the next retry handle it
+                raise
+        
+        # 4. Finalize
+        await self.db.update_job_status(job_id, JobStatus.TELEGRAM_SENT)
+    
+    def generate_ticket_image(self, event, user, ticket_code: str) -> bytes:
+        """
+        Generate JPG image with:
+        - Event title and details
+        - User name
+        - QR code containing ticket_code
+        - Ticket design/styling
+        """
+        # 1. Generate QR code image from ticket_code
+        qr_image = self.qr_generator.generate(
+            data=ticket_code,
+            size=200  # pixels
+        )
+        
+        # 2. Create ticket image with:
+        #    - Event title (large, prominent)
+        #    - Event date/time
+        #    - Venue name
+        #    - User's full name
+        #    - QR code (embedded)
+        #    - Ticket code (human-readable)
+        #    - Organiser branding/logo (if available)
+        
+        ticket_image = self.image_generator.create_ticket(
+            event_title=event.title,
+            event_date=event.start_time.strftime("%B %d, %Y at %I:%M %p"),
+            venue=f"{event.venue_name}, {event.city}",
+            attendee_name=user.full_name,
+            ticket_code=ticket_code,
+            qr_code_image=qr_image,
+            organiser_logo=event.organiser_logo_url if hasattr(event, 'organiser_logo_url') else None
+        )
+        
+        # 3. Convert to JPG bytes
+        return ticket_image.to_jpeg_bytes(quality=95)
+    
+    def _generate_ticket_code(self, payment_id: UUID4, user_id: UUID4) -> str:
+        """
+        Generate unique ticket code for QR code.
+        Format: TKT-{short_hash} or similar
+        """
+        import hashlib
+        combined = f"{payment_id}{user_id}".encode()
+        hash_hex = hashlib.sha256(combined).hexdigest()[:12].upper()
+        return f"TKT-{hash_hex}"
+    
+    async def _send_telegram_photo(self, chat_id: int, photo_url: str):
+        """Send JPG image via Telegram Bot API"""
+        # Implementation would call Telegram Bot API sendPhoto method
+        # Using photo_url (S3 URL) or uploading bytes directly
+        pass

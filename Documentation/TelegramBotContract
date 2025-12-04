@@ -1,0 +1,443 @@
+"""
+Telegram Bot Implementation Contract
+This file defines the data structures, AI integration, and conversation flows for the AI-powered Telegram bot.
+Each organiser has their own bot instance, managing one event at a time.
+"""
+
+from enum import Enum
+from typing import Optional, Dict, Any, List
+from pydantic import BaseModel, UUID4
+from datetime import datetime
+
+# --- Data Structures ---
+
+class ConversationState(str, Enum):
+    """Tracks where the user is in the purchase flow"""
+    START = "start"  # Initial greeting / onboarding
+    COLLECTING_INFO = "collecting_info"  # Gathering name, email, etc.
+    CONFIRMING_DETAILS = "confirming_details"  # Review before payment
+    PAYMENT_PENDING = "payment_pending"  # Waiting for Stripe payment
+    PAYMENT_COMPLETE = "payment_complete"  # Payment succeeded, ticket generating
+    COMPLETED = "completed"  # Ticket delivered
+    CANCELLED = "cancelled"  # User cancelled or payment failed
+
+class MessageRole(str, Enum):
+    """For conversation history storage"""
+    USER = "user"
+    ASSISTANT = "assistant"
+    SYSTEM = "system"
+class TelegramBotMessage(BaseModel):
+    """Structure for storing conversation history"""
+    id: UUID4
+    telegram_chat_id: int
+    organiser_id: UUID4
+    role: MessageRole
+    content: str
+    metadata: Optional[Dict[str, Any]] = None  # For structured data (event_id, payment_id, etc.)
+    created_at: datetime
+
+class UserContext(BaseModel):
+    """Current state of user interaction"""
+    telegram_chat_id: int
+    telegram_user_id: int
+    telegram_username: Optional[str]
+    user_id: Optional[UUID4]  # Linked user record
+    organiser_id: UUID4
+    event_id: UUID4  # Current active event for this organiser
+    state: ConversationState
+    collected_data: Dict[str, Any]  # name, email, quantity, etc.
+    payment_intent_id: Optional[str]  # Stripe payment intent
+    last_interaction_at: datetime
+
+# --- AI Integration Contract ---
+
+class AIConversationHandler:
+    """
+    AI-powered conversation handler.
+    Integrates with LLM (OpenAI, Anthropic, etc.) to handle natural language.
+    """
+    
+    def __init__(self, db, llm_client, organiser_id: UUID4):
+        self.db = db
+        self.llm = llm_client
+        self.organiser_id = organiser_id
+    
+    async def process_message(
+        self, 
+        telegram_chat_id: int,
+        telegram_user_id: int,
+        message_text: str,
+        telegram_username: Optional[str] = None
+    ) -> str:
+        """
+        Main entry point for processing user messages.
+        Returns response text to send back to user.
+        """
+        # 1. Load or create user context
+        context = await self.db.get_or_create_user_context(
+            telegram_chat_id=telegram_chat_id,
+            telegram_user_id=telegram_user_id,
+            telegram_username=telegram_username,
+            organiser_id=self.organiser_id
+        )
+        
+        # 2. Load conversation history (last N messages for context)
+        history = await self.db.get_conversation_history(
+            telegram_chat_id=telegram_chat_id,
+            limit=20  # Last 20 messages for context window
+        )
+        
+        # 3. Get current event details
+        event = await self.db.get_active_event(context.organiser_id)
+        if not event:
+            return "Sorry, there are no active events at the moment. Please check back later!"
+        
+        # 4. Build AI prompt with context
+        system_prompt = self._build_system_prompt(event, context)
+        messages = self._format_messages_for_llm(system_prompt, history, message_text)
+        
+        # 5. Get AI response
+        ai_response = await self.llm.chat_completion(messages)
+        
+        # 6. Parse AI response for structured actions
+        action = self._parse_ai_response(ai_response, context)
+        
+        # 7. Execute action (update state, collect data, initiate payment, etc.)
+        response_text = await self._execute_action(action, context, event)
+        
+        # 8. Save conversation to history
+        await self.db.save_message(
+            telegram_chat_id=telegram_chat_id,
+            organiser_id=self.organiser_id,
+            role=MessageRole.USER,
+            content=message_text
+        )
+        await self.db.save_message(
+            telegram_chat_id=telegram_chat_id,
+            organiser_id=self.organiser_id,
+            role=MessageRole.ASSISTANT,
+            content=response_text,
+            metadata=action
+        )
+        
+        return response_text
+    
+    def _build_system_prompt(self, event, context: UserContext) -> str:
+        """Build system prompt for AI with event and user context"""
+        return f"""
+You are a helpful ticket sales assistant for an event ticketing platform.
+
+EVENT INFORMATION:
+- Title: {event.title}
+- Description: {event.description}
+- Date & Time: {event.start_time}
+- Venue: {event.venue_name}, {event.city}
+- Pricing: {self._format_pricing(event.seat_map_config)}
+
+CURRENT USER STATE: {context.state.value}
+COLLECTED DATA: {context.collected_data}
+
+YOUR TASKS:
+1. Greet new users warmly and explain the event
+2. Collect required information: full name, email address, ticket quantity
+3. Confirm details before proceeding to payment
+4. Guide users through the payment process
+5. Provide helpful responses to questions about the event
+
+CONVERSATION FLOW:
+- START: Welcome user, explain event, ask for name
+- COLLECTING_INFO: Gather name, email, quantity (validate email format, quantity > 0)
+- CONFIRMING_DETAILS: Show summary, ask for confirmation
+- PAYMENT_PENDING: Inform user payment link is being generated
+- COMPLETED: Thank user, inform them ticket will be delivered shortly
+
+IMPORTANT RULES:
+- Be friendly and conversational
+- Only collect information you need (name, email, quantity)
+- Validate email format (must contain @)
+- Validate quantity is a positive integer
+- Don't make up event details - only use what's provided
+- If user asks about something not in the event info, politely say you don't have that information
+- Keep responses concise but helpful
+"""
+    
+    def _format_pricing(self, seat_map_config: Dict) -> str:
+        """Format pricing from seat map config"""
+        if not seat_map_config or 'pricing_tiers' not in seat_map_config:
+            return "Contact organiser for pricing"
+        tiers = seat_map_config['pricing_tiers']
+        return ", ".join([f"{tier['name']}: ${tier['price']/100:.2f}" for tier in tiers])
+    
+    def _format_messages_for_llm(
+        self, 
+        system_prompt: str, 
+        history: List[TelegramBotMessage], 
+        current_message: str
+    ) -> List[Dict]:
+        """Format conversation history for LLM API"""
+        messages = [{"role": "system", "content": system_prompt}]
+        
+        for msg in history:
+            role = "user" if msg.role == MessageRole.USER else "assistant"
+            messages.append({"role": role, "content": msg.content})
+        
+        messages.append({"role": "user", "content": current_message})
+        return messages
+    
+    def _parse_ai_response(self, ai_response: str, context: UserContext) -> Dict[str, Any]:
+        """
+        Parse AI response to extract structured actions.
+        The AI should indicate state transitions and data collection.
+        """
+        action = {
+            "response_text": ai_response,
+            "state_transition": None,
+            "collected_data": {},
+            "trigger_payment": False
+        }
+        
+        # Simple parsing logic - in production, use structured outputs or function calling
+        # For now, detect keywords/patterns in AI response
+        
+        # Check if collecting info
+        if context.state == ConversationState.START:
+            if any(word in ai_response.lower() for word in ["name", "what's your name"]):
+                action["state_transition"] = ConversationState.COLLECTING_INFO
+        
+        # Check if ready for payment
+        if context.state == ConversationState.CONFIRMING_DETAILS:
+            if any(word in ai_response.lower() for word in ["proceed", "payment", "pay"]):
+                action["trigger_payment"] = True
+                action["state_transition"] = ConversationState.PAYMENT_PENDING
+        
+        return action
+    
+    async def _execute_action(
+        self, 
+        action: Dict[str, Any], 
+        context: UserContext,
+        event
+    ) -> str:
+        """Execute parsed action and return final response text"""
+        response_text = action["response_text"]
+        
+        # Update state if needed
+        if action["state_transition"]:
+            await self.db.update_user_context_state(
+                telegram_chat_id=context.telegram_chat_id,
+                new_state=action["state_transition"]
+            )
+        
+        # Trigger payment if needed
+        if action["trigger_payment"]:
+            # Create Stripe payment link via FastAPI backend
+            payment_link = await self._create_payment_link(context, event)
+            response_text += f"\n\nPlease complete your payment here: {payment_link}"
+        
+        return response_text
+    
+    async def _create_payment_link(self, context: UserContext, event) -> str:
+        """Call FastAPI backend to create Stripe checkout session"""
+        # This would make HTTP request to FastAPI /checkout/session endpoint
+        # with telegram_id, event_id, quantity, etc.
+        pass
+
+# --- Information Collection Flow ---
+
+class InformationCollector:
+    """
+    Handles structured information collection from user messages.
+    Works alongside AI to extract and validate data.
+    """
+    
+    @staticmethod
+    def extract_name(message: str) -> Optional[str]:
+        """Extract name from user message"""
+        # Simple extraction - in production, use NLP or ask AI to extract
+        # Remove common phrases like "my name is", "I'm", etc.
+        message = message.lower().strip()
+        for prefix in ["my name is", "i'm", "i am", "name is", "call me"]:
+            if message.startswith(prefix):
+                return message[len(prefix):].strip().title()
+        return message.title() if len(message) < 100 else None
+    
+    @staticmethod
+    def extract_email(message: str) -> Optional[str]:
+        """Extract email from user message"""
+        import re
+        email_pattern = r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b'
+        matches = re.findall(email_pattern, message)
+        return matches[0] if matches else None
+    
+    @staticmethod
+    def extract_quantity(message: str) -> Optional[int]:
+        """Extract ticket quantity from user message"""
+        import re
+        # Look for numbers
+        numbers = re.findall(r'\d+', message)
+        if numbers:
+            qty = int(numbers[0])
+            return qty if 1 <= qty <= 10 else None  # Reasonable limit
+        return None
+
+# --- Payment Integration ---
+
+class PaymentHandler:
+    """
+    Handles payment initiation and status tracking.
+    Integrates with FastAPI backend and Stripe.
+    """
+    
+    def __init__(self, api_client, db):
+        self.api = api_client  # FastAPI HTTP client
+        self.db = db
+    
+    async def initiate_payment(
+        self,
+        telegram_chat_id: int,
+        telegram_user_id: int,
+        event_id: UUID4,
+        quantity: int,
+        user_data: Dict[str, Any]
+    ) -> str:
+        """
+        Create Stripe checkout session via FastAPI.
+        Returns payment URL.
+        """
+        response = await self.api.post(
+            "/checkout/session",
+            json={
+                "event_id": str(event_id),
+                "quantity": quantity,
+                "telegram_id": telegram_user_id,
+                "user_data": user_data  # name, email
+            }
+        )
+        
+        checkout_data = response.json()
+        payment_url = checkout_data["checkout_url"]
+        
+        # Update user context
+        await self.db.update_user_context(
+            telegram_chat_id=telegram_chat_id,
+            state=ConversationState.PAYMENT_PENDING,
+            payment_intent_id=checkout_data.get("payment_intent_id")
+        )
+        
+        return payment_url
+    
+    async def handle_payment_webhook(self, stripe_event: Dict):
+        """
+        Called by FastAPI when Stripe webhook is received.
+        Updates user context and notifies user via Telegram.
+        """
+        if stripe_event["type"] == "payment_intent.succeeded":
+            payment_intent_id = stripe_event["data"]["object"]["id"]
+            
+            # Find user context by payment_intent_id
+            context = await self.db.get_context_by_payment_intent(payment_intent_id)
+            
+            if context:
+                # Update state
+                await self.db.update_user_context_state(
+                    telegram_chat_id=context.telegram_chat_id,
+                    new_state=ConversationState.PAYMENT_COMPLETE
+                )
+                
+                # Send confirmation message via Telegram
+                await self._send_telegram_message(
+                    chat_id=context.telegram_chat_id,
+                    text="✅ Payment successful! Your ticket is being generated and will be delivered shortly."
+                )
+
+# --- Telegram Bot Main Handler ---
+
+class TelegramBotHandler:
+    """
+    Main handler for Telegram webhook events.
+    Routes messages to AI conversation handler.
+    """
+    
+    def __init__(self, db, ai_handler: AIConversationHandler, payment_handler: PaymentHandler):
+        self.db = db
+        self.ai_handler = ai_handler
+        self.payment_handler = payment_handler
+    
+    async def handle_webhook(self, webhook_data: Dict):
+        """
+        Process incoming Telegram webhook.
+        Called by FastAPI when Telegram sends webhook.
+        """
+        message = webhook_data.get("message")
+        if not message:
+            return
+        
+        chat_id = message["chat"]["id"]
+        user_id = message["from"]["id"]
+        username = message["from"].get("username")
+        text = message.get("text", "")
+        
+        # Handle commands
+        if text.startswith("/"):
+            response = await self._handle_command(text, chat_id, user_id)
+        else:
+            # Process with AI
+            response = await self.ai_handler.process_message(
+                telegram_chat_id=chat_id,
+                telegram_user_id=user_id,
+                message_text=text,
+                telegram_username=username
+            )
+        
+        # Send response back to Telegram
+        await self._send_telegram_message(chat_id, response)
+    
+    async def _handle_command(self, command: str, chat_id: int, user_id: int) -> str:
+        """Handle Telegram commands like /start, /help"""
+        if command == "/start":
+            return await self.ai_handler.process_message(
+                telegram_chat_id=chat_id,
+                telegram_user_id=user_id,
+                message_text="Hello! I'd like to buy tickets."
+            )
+        elif command == "/help":
+            return "I can help you purchase tickets for the event. Just start chatting with me!"
+        else:
+            return "I didn't understand that command. Try /help for assistance."
+    
+    async def _send_telegram_message(self, chat_id: int, text: str):
+        """Send message via Telegram Bot API"""
+        # Implementation would call Telegram Bot API
+        pass
+
+# --- Database Schema Extensions ---
+
+"""
+Additional tables needed for Telegram bot:
+
+1. conversation_history
+   - id UUID PRIMARY KEY
+   - telegram_chat_id BIGINT
+   - organiser_id UUID REFERENCES organisers(id)
+   - role VARCHAR(20) -- 'user', 'assistant', 'system'
+   - content TEXT
+   - metadata JSONB
+   - created_at TIMESTAMPTZ
+
+2. user_contexts (or extend telegram_bindings)
+   - telegram_chat_id BIGINT PRIMARY KEY
+   - telegram_user_id BIGINT
+   - organiser_id UUID
+   - user_id UUID REFERENCES users(id)
+   - event_id UUID REFERENCES events(id)
+   - state VARCHAR(50) -- ConversationState enum
+   - collected_data JSONB -- name, email, quantity, etc.
+   - payment_intent_id VARCHAR(255)
+   - last_interaction_at TIMESTAMPTZ
+   - updated_at TIMESTAMPTZ
+
+Indexes:
+- idx_conversation_chat ON conversation_history(telegram_chat_id, created_at)
+- idx_context_organiser ON user_contexts(organiser_id, state)
+"""
+

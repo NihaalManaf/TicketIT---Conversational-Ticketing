@@ -1,0 +1,120 @@
+-- ticketIT Database Schema
+-- Target: Neon Postgres
+
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- 1. Users
+-- Core identity. Can be linked to Telegram or Email.
+CREATE TABLE users (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    email VARCHAR(255) UNIQUE,
+    full_name VARCHAR(255),
+    telegram_chat_id BIGINT UNIQUE, -- The primary delivery channel
+    telegram_username VARCHAR(255),
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 2. Organisers
+-- Platform administrators or event creators.
+CREATE TABLE organisers (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    email VARCHAR(255) UNIQUE NOT NULL,
+    hashed_password VARCHAR(255) NOT NULL,
+    company_name VARCHAR(255),
+    api_key VARCHAR(64) UNIQUE, -- For external integrations
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 3. Events
+CREATE TABLE events (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    organiser_id UUID REFERENCES organisers(id),
+    title VARCHAR(255) NOT NULL,
+    description TEXT,
+    start_time TIMESTAMPTZ NOT NULL,
+    venue_name VARCHAR(255),
+    city VARCHAR(100),
+    seat_map_config JSONB, -- Stores layout, pricing tiers, capacity
+    is_public BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX idx_events_city ON events(city) WHERE is_public = TRUE;
+CREATE INDEX idx_events_start_time ON events(start_time);
+
+-- 4. Audit & Idempotency Logs
+-- Critical for webhook handling.
+CREATE TABLE webhooks_log (
+    stripe_event_id VARCHAR(255) PRIMARY KEY,
+    processed_at TIMESTAMPTZ DEFAULT NOW(),
+    event_type VARCHAR(100)
+);
+
+-- 5. Payments
+-- The financial source of truth.
+CREATE TYPE payment_status AS ENUM ('initiated', 'succeeded', 'failed', 'refunded');
+
+CREATE TABLE payments (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    user_id UUID REFERENCES users(id),
+    event_id UUID REFERENCES events(id),
+    stripe_payment_intent_id VARCHAR(255) UNIQUE NOT NULL,
+    stripe_customer_id VARCHAR(255),
+    amount INTEGER NOT NULL, -- In cents
+    currency VARCHAR(3) DEFAULT 'usd',
+    status payment_status NOT NULL DEFAULT 'initiated',
+    metadata JSONB, -- Stores checkout session details
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX idx_payments_user ON payments(user_id);
+CREATE INDEX idx_payments_status ON payments(status);
+
+-- 6. Ticket Jobs (The Transactional Outbox)
+-- Manages the state of ticket generation.
+CREATE TYPE job_status AS ENUM ('pending', 'processing', 'ticket_issued', 'telegram_sent', 'failed');
+
+CREATE TABLE ticket_jobs (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    payment_id UUID REFERENCES payments(id),
+    user_id UUID REFERENCES users(id),
+    event_id UUID REFERENCES events(id),
+    status job_status NOT NULL DEFAULT 'pending',
+    retry_count INT DEFAULT 0,
+    last_error TEXT,
+    next_run_at TIMESTAMPTZ DEFAULT NOW(),
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Index for the worker to poll efficiently
+CREATE INDEX idx_jobs_pending ON ticket_jobs(status, next_run_at) 
+WHERE status IN ('pending', 'processing');
+
+-- 7. Tickets
+-- The final artifact.
+CREATE TYPE ticket_status AS ENUM ('valid', 'used', 'void');
+
+CREATE TABLE tickets (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    event_id UUID REFERENCES events(id),
+    user_id UUID REFERENCES users(id),
+    payment_id UUID REFERENCES payments(id),
+    ticket_code VARCHAR(50) UNIQUE NOT NULL, -- QR Code content
+    s3_url TEXT, -- Link to the generated JPG ticket image
+    telegram_message_id BIGINT, -- Idempotency for Telegram sending
+    status ticket_status DEFAULT 'valid',
+    seat_info JSONB, -- Specific seat row/number
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 8. Telegram Bindings (Optional helper)
+-- Tracks state of user conversations/onboarding
+CREATE TABLE telegram_bindings (
+    telegram_user_id BIGINT PRIMARY KEY,
+    user_id UUID REFERENCES users(id),
+    is_active BOOLEAN DEFAULT TRUE,
+    last_interaction_at TIMESTAMPTZ
+);

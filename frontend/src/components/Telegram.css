@@ -1,0 +1,255 @@
+.telegram-container {
+  max-width: 800px;
+  margin: 0 auto;
+  padding: 2rem;
+}
+
+.telegram-header {
+  margin-bottom: 2rem;
+}
+
+.telegram-header h2 {
+  font-size: 2rem;
+  margin-bottom: 0.5rem;
+  color: #1a1a1a;
+}
+
+.telegram-subtitle {
+  color: #666;
+  font-size: 1rem;
+}
+
+.bot-status-card {
+  background: #e8f5e9;
+  border: 1px solid #4caf50;
+  border-radius: 8px;
+  padding: 1.5rem;
+  margin-bottom: 2rem;
+}
+
+.status-header {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.status-icon {
+  font-size: 1.5rem;
+}
+
+.status-header h3 {
+  margin: 0;
+  color: #2e7d32;
+  font-size: 1.25rem;
+}
+
+.bot-details {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.bot-detail-item {
+  display: flex;
+  gap: 1rem;
+}
+
+.detail-label {
+  font-weight: 600;
+  color: #555;
+  min-width: 120px;
+}
+
+.detail-value {
+  color: #1a1a1a;
+}
+
+.telegram-form-card {
+  background: white;
+  border: 1px solid #e0e0e0;
+  border-radius: 8px;
+  padding: 2rem;
+  margin-bottom: 2rem;
+}
+
+.telegram-form {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.form-group label {
+  display: block;
+  margin-bottom: 0.5rem;
+  font-weight: 600;
+  color: #1a1a1a;
+}
+
+.form-help {
+  font-size: 0.875rem;
+  color: #666;
+  margin-bottom: 0.5rem;
+}
+
+.form-help a {
+  color: #1976d2;
+  text-decoration: none;
+}
+
+.form-help a:hover {
+  text-decoration: underline;
+}
+
+.form-group input {
+  width: 100%;
+  padding: 0.75rem;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  font-size: 1rem;
+  font-family: 'Courier New', monospace;
+}
+
+.form-group input:focus {
+  outline: none;
+  border-color: #1976d2;
+  box-shadow: 0 0 0 2px rgba(25, 118, 210, 0.1);
+}
+
+.form-group input.error {
+  border-color: #d32f2f;
+}
+
+.form-group input:disabled {
+  background-color: #f5f5f5;
+  cursor: not-allowed;
+}
+
+.error-message {
+  background: #ffebee;
+  color: #c62828;
+  padding: 0.75rem;
+  border-radius: 4px;
+  border: 1px solid #ef5350;
+}
+
+.success-message {
+  background: #e8f5e9;
+  color: #2e7d32;
+  padding: 0.75rem;
+  border-radius: 4px;
+  border: 1px solid #4caf50;
+}
+
+.telegram-info-card {
+  background: #f5f5f5;
+  border-radius: 8px;
+  padding: 1.5rem;
+}
+
+.telegram-info-card h3 {
+  margin-top: 0;
+  margin-bottom: 1rem;
+  color: #1a1a1a;
+}
+
+.telegram-info-card ol {
+  margin: 0 0 1rem 0;
+  padding-left: 1.5rem;
+}
+
+.telegram-info-card li {
+  margin-bottom: 0.5rem;
+  line-height: 1.6;
+}
+
+.telegram-info-card code {
+  background: #e0e0e0;
+  padding: 0.2rem 0.4rem;
+  border-radius: 3px;
+  font-family: 'Courier New', monospace;
+  font-size: 0.9rem;
+}
+
+.info-note {
+  background: white;
+  padding: 1rem;
+  border-radius: 4px;
+  border-left: 4px solid #1976d2;
+  margin-top: 1rem;
+}
+
+.info-note strong {
+  color: #1976d2;
+}
+
+.webhook-card {
+  background: white;
+  border: 1px solid #e0e0e0;
+  border-radius: 8px;
+  padding: 2rem;
+  margin-bottom: 2rem;
+}
+
+.webhook-card h3 {
+  margin-top: 0;
+  margin-bottom: 1.5rem;
+  color: #1a1a1a;
+}
+
+.webhook-url-display {
+  margin-bottom: 1.5rem;
+}
+
+.webhook-url-display label {
+  display: block;
+  margin-bottom: 0.5rem;
+  font-weight: 600;
+  color: #1a1a1a;
+}
+
+.webhook-url-container {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.webhook-url {
+  flex: 1;
+  background: #f5f5f5;
+  padding: 0.75rem;
+  border-radius: 4px;
+  font-family: 'Courier New', monospace;
+  font-size: 0.9rem;
+  word-break: break-all;
+  border: 1px solid #ddd;
+}
+
+.btn-copy {
+  white-space: nowrap;
+  padding: 0.75rem 1rem;
+}
+
+.webhook-instructions {
+  color: #666;
+  margin-bottom: 1rem;
+}
+
+.webhook-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.webhook-note {
+  font-size: 0.875rem;
+  color: #666;
+  margin: 0;
+}
+
+.loading {
+  text-align: center;
+  padding: 2rem;
+  color: #666;
+}
+
